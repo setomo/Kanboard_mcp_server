@@ -22,18 +22,42 @@ KANBOARD_AUTH_HEADER = header_val.strip() if header_val else None
 # Debug Mode
 DEBUG = os.getenv("DEBUG", "false").lower() == "true"
 DEFAULT_USER_ID = 2  # Assumes Admin/User tomo 2 is making the comments
+import logging
+from logging.handlers import RotatingFileHandler
+
+# --- LOGGING SETUP ---
+# Configure rotating log: max 5MB per file, keep 3 backups
 LOG_FILE = "debug.log"
+VERSION = "0.3.0"
+
+logger = logging.getLogger("Kanboard_MCP")
+logger.setLevel(logging.DEBUG if DEBUG else logging.INFO)
+formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s')
+
+# Rotating File Handler
+handler = RotatingFileHandler(LOG_FILE, maxBytes=5*1024*1024, backupCount=3, encoding='utf-8')
+handler.setFormatter(formatter)
+logger.addHandler(handler)
+
+# Capture FastMCP and Uvicorn logs
+for log_name in ["fastmcp", "uvicorn", "uvicorn.access", "starlette"]:
+    l = logging.getLogger(log_name)
+    l.setLevel(logging.DEBUG)
+    l.addHandler(handler)
+    l.propagate = False # Prevent double logging if root logger is effectively used
+
+# Also log to stderr if running in docker (optional, but good for `docker logs`)
+# stream_handler = logging.StreamHandler()
+# stream_handler.setFormatter(formatter)
+# logger.addHandler(stream_handler)
 
 def debug_log(message: str):
-    """Logs to a file (if DEBUG)."""
+    """Facade for the new logger."""
     if DEBUG:
-        import datetime
-        timestamp = datetime.datetime.now().isoformat()
-        try:
-            with open(LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(f"[{timestamp}] [DEBUG] {message}\n")
-        except Exception:
-            pass
+        logger.debug(message)
+    else:
+        # If not DEBUG, we might still want critical info, but user asked for debug logs specifically
+        pass
 
 def _get_auth_headers():
     """
@@ -110,6 +134,7 @@ async def create_task(title: str, project_id: int, description: str = "") -> str
     data = await _call_kanboard("createTask", {
         "title": title,
         "project_id": project_id,
+        "owner_id": DEFAULT_USER_ID,
         "description": description
     })
     if "result" in data:
@@ -117,17 +142,135 @@ async def create_task(title: str, project_id: int, description: str = "") -> str
     return f"❌ Error: {data.get('error', {}).get('message')}"
 
 @mcp.tool()
-async def add_comment(task_id: int, content: str) -> str:
+async def add_comment(content: str, task_id: int = None, id: int = None) -> str:
     """Add a comment to a task."""
-    debug_log(f"Tool add_comment called: task_id={task_id}")
+    real_id = task_id or id
+    debug_log(f"Tool add_comment called: task_id={task_id}, id={id}, content={content}")
+    
+    if not real_id:
+        return "❌ Error: Missing 'task_id'."
+
     data = await _call_kanboard("createComment", {
-        "task_id": task_id,
+        "task_id": real_id,
         "user_id": DEFAULT_USER_ID,
         "content": content
     })
     if "result" in data:
-        return f"✅ Comment added to Task {task_id}."
+        return f"✅ Comment added to Task {real_id}."
     return f"❌ Error: {data.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def update_task_description(description: str, task_id: int = None, id: int = None) -> str:
+    """Update a task's description."""
+    real_id = task_id or id
+    debug_log(f"Tool update_task_description called: task_id={task_id}, id={id}")
+    
+    if not real_id:
+        return "❌ Error: Missing 'task_id'."
+
+    data = await _call_kanboard("updateTask", {"id": real_id, "description": description})
+    if "result" in data and data["result"]:
+        return f"✅ Task {real_id} description updated."
+    return f"❌ Error: {data.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def update_task_title(title: str, task_id: int = None, id: int = None) -> str:
+    """Update a task's title."""
+    real_id = task_id or id
+    debug_log(f"Tool update_task_title called: task_id={task_id}, id={id}")
+
+    if not real_id:
+        return "❌ Error: Missing 'task_id'."
+
+    data = await _call_kanboard("updateTask", {"id": real_id, "title": title})
+    if "result" in data and data["result"]:
+        return f"✅ Task {real_id} title updated."
+    return f"❌ Error: {data.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def update_task_due_date(date_due: str, task_id: int = None, id: int = None) -> str:
+    """Update a task's due date (YYYY-MM-DD HH:MM)."""
+    real_id = task_id or id
+    debug_log(f"Tool update_task_due_date called: task_id={task_id}, id={id}")
+
+    if not real_id:
+        return "❌ Error: Missing 'task_id'."
+
+    data = await _call_kanboard("updateTask", {"id": real_id, "date_due": date_due})
+    if "result" in data and data["result"]:
+        return f"✅ Task {real_id} due date updated."
+    return f"❌ Error: {data.get('error', {}).get('message')}"
+    
+@mcp.tool()
+async def update_task_color(color_id: str, task_id: int = None, id: int = None) -> str:
+    """Update a task's color."""
+    real_id = task_id or id
+    debug_log(f"Tool update_task_color called: task_id={task_id}, id={id}")
+
+    if not real_id:
+        return "❌ Error: Missing 'task_id'."
+
+    data = await _call_kanboard("updateTask", {"id": real_id, "color_id": color_id})
+    if "result" in data and data["result"]:
+        return f"✅ Task {real_id} color updated."
+    return f"❌ Error: {data.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def update_task_full(
+    task_id: int = None,
+    id: int = None,
+    title: str = None,
+    color_id: str = None,
+    owner_id: int = None,
+    date_due: str = None,
+    description: str = None,
+    category_id: int = None,
+    score: int = None,
+    priority: int = None,
+    recurrence_status: int = None,
+    recurrence_trigger: int = None,
+    recurrence_factor: int = None,
+    recurrence_timeframe: int = None,
+    recurrence_basedate: int = None,
+    reference: str = None,
+    tags: list[str] = None,
+    date_started: str = None
+) -> str:
+    """
+    Update multiple fields of a task at once.
+    """
+    real_id = task_id or id
+    debug_log(f"Tool update_task_full called: task_id={task_id}, id={id}")
+    
+    if not real_id:
+        return "❌ Error: Missing 'task_id'."
+        
+    params = {"id": real_id}
+    
+    # Map optional parameters
+    if title is not None: params["title"] = title
+    if color_id is not None: params["color_id"] = color_id
+    if owner_id is not None: params["owner_id"] = owner_id
+    if date_due is not None: params["date_due"] = date_due
+    if description is not None: params["description"] = description
+    if category_id is not None: params["category_id"] = category_id
+    if score is not None: params["score"] = score
+    if priority is not None: params["priority"] = priority
+    if recurrence_status is not None: params["recurrence_status"] = recurrence_status
+    if recurrence_trigger is not None: params["recurrence_trigger"] = recurrence_trigger
+    if recurrence_factor is not None: params["recurrence_factor"] = recurrence_factor
+    if recurrence_timeframe is not None: params["recurrence_timeframe"] = recurrence_timeframe
+    if recurrence_basedate is not None: params["recurrence_basedate"] = recurrence_basedate
+    if reference is not None: params["reference"] = reference
+    if tags is not None: params["tags"] = tags
+    if date_started is not None: params["date_started"] = date_started
+
+    data = await _call_kanboard("updateTask", params)
+    debug_log(f"update_task_full API response: {data}")
+    
+    if "result" in data and data["result"]:
+        return f"✅ Task {real_id} updated."
+    return f"❌ Error or Failed: {data.get('error', {}).get('message') or 'False returned'}"
 
 @mcp.tool()
 async def start_task(project_id: int, task_id: int) -> str:
@@ -160,7 +303,13 @@ async def get_project_tasks(project_id: int) -> str:
     data = await _call_kanboard("getAllTasks", {"project_id": project_id, "status_id": 1})
     if "result" in data:
         tasks = data['result']
-        if not tasks: return "No active tasks."
+        debug_log(f"get_project_tasks result type: {type(tasks)}, value: {tasks}")
+        if tasks is None or tasks == []:
+            return "No active tasks found."
+        
+        if not isinstance(tasks, list):
+             return f"Unexpected API response format: {tasks}"
+
         output = [f"Found {len(tasks)} tasks:"]
         for t in tasks:
             col_name = t.get('column_name', 'Unknown')
@@ -177,8 +326,11 @@ async def get_all_projects() -> str:
     debug_log("Tool get_all_projects called")
     data = await _call_kanboard("getAllProjects")
     if "result" in data:
-        projects = [f"ID {p['id']}: {p['name']}" for p in data['result']]
-        return "\n".join(projects) if projects else "No projects found."
+        projects = data['result']
+        if not projects:
+            return "No projects found."
+        projects = [f"ID {p['id']}: {p['name']}" for p in projects]
+        return "\n".join(projects)
     return f"Error: {data.get('error')}"
 
 @mcp.tool()
@@ -402,6 +554,7 @@ async def get_project_activity(project_id: int) -> str:
     return f"❌ Error: {data.get('error', {}).get('message')}"
 
 if __name__ == "__main__":
+    debug_log(f"=== Starting Kanboard MCP Server v{VERSION} ===")
     #mcp.run(transport="http", host="127.0.0.1", port=8001)
     if MODE == "stdio":
         # MCP SDK stdio (what mcpo likes)
