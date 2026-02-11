@@ -1,0 +1,1 @@
+docker run --name uspto-mcpo --network openwebui-net --rm  --entrypoint /app/.venv/bin/python  -p 9990:8001 -e USPTO_API_KEY="vgtjyevdobiqngtknjynrtsqbxvapm"  -e MCP_TRANSPORT="http"  uspto-mcpo   /app/server.py

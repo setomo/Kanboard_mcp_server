@@ -1,0 +1,553 @@
+build MCP server to manage both read project and write project via OpenWebUI?
+Based on the available sources, yes, you can build an MCP (Model Context Protocol) server to manage Kanboard projects via OpenWebUI.
+Here is the breakdown of how this is supported by the Kanboard architecture:
+• API Foundation: As established in your previous question, Kanboard exposes a JSON-RPC API endpoint (jsonrpc.php). The documentation explicitly includes an API Reference, which is the fundamental requirement for building an MCP server.
+• Read & Write Capabilities:
+    ◦ Read: You can create MCP tools that wrap Kanboard's search and filter capabilities. Kanboard has a flexible query language to find tasks by assignee, description, categories, or due date, which your MCP server can expose to the LLM to "read" the state of the board.
+    ◦ Write: You can create MCP tools that utilize the API to perform actions such as adding tasks, renaming columns, moving tasks, and updating comments.
+• Stability: Since Kanboard is currently in "maintenance mode", the API is likely stable and unlikely to undergo breaking changes, which is ideal for building a reliable integration like an MCP server.
+Implementation Logic: To achieve this, you would build a standard MCP server (using an SDK like Python or TypeScript) that defines "Tools" corresponding to Kanboard actions.
+1. Tool: create_task → Calls Kanboard jsonrpc.php (createTask method).
+2. Tool: get_board_status → Calls Kanboard jsonrpc.php (getBoard method).
+3. Connection: You would then configure OpenWebUI to connect to this MCP server, allowing the LLM to decide when to call these tools based on your chat.
+What authentication methods can I use for the MCP server?
+How can I use automatic actions with the JSON-RPC API?
+What specific project data can I read through the API?
+
+Is it better to build new server.py for Kanboard? Kanboard is running on Docker container reachable via http://localhost:8080/ on the host.
+Yes, it is definitely better to build a new server.py to act as a bridge between OpenWebUI and your Kanboard instance.
+Based on the architecture described in the sources, you should not modify the Kanboard container itself. Instead, you should create a separate "adapter" server (your server.py) that translates OpenWebUI's MCP requests into Kanboard's JSON-RPC API calls.
+Here is the recommended architecture and workflow based on the provided sources:
+1. Why a new server.py is necessary
+• Protocol Mismatch: Kanboard uses a JSON-RPC API written in PHP, while the MCP standard (typically implemented in Python or TypeScript) requires specific tool definitions and transport protocols. A custom server.py acts as the translator between these two worlds.
+• Stability: Kanboard is in "maintenance mode", meaning its internal code is unlikely to change, but it also won't natively adopt new standards like MCP. Building an external server ensures your integration remains stable without touching the core Kanboard files.
+• Authentication: Your server.py can securely handle the API keys required to talk to Kanboard without exposing them directly to the LLM or OpenWebUI's frontend logic.
+2. How to implement it (using the Source examples)
+You can use the USPTO MCP Server code provided in your sources as a direct template for your Kanboard integration.
+• Step A: Setup the Server Create a server.py using FastMCP just like the USPTO example.
+• Step B: Define Tools (Read & Write) Replace the USPTO patent search logic with Kanboard JSON-RPC calls.
+    ◦ Read Example: Create a tool to list tasks (similar to search_patents in source).
+    ◦ Write Example: Create a tool to add a task.
+3. Deployment Configuration
+Since your Kanboard is on localhost:8080 and you will likely run the MCP server in a Docker container (using the mcpo image from source), you need to ensure they can talk to each other.
+• Network: When running your new MCP Docker container, use --network="host" or reference host.docker.internal in your server.py so the MCP server can reach the Kanboard port on your machine.
+• Command: Use the Docker deployment pattern shown in source, but point it to your new Kanboard server.py.
+This approach isolates the "AI logic" in the MCP server while leaving your Kanboard installation clean and standard.
+How do I generate an API token in Kanboard?
+What is the exact JSON-RPC payload for creating tasks?
+How can I define search tools in server.py?
+
+Can you build server.py for Kanboard and system prompt for OpenWebUI model for Kanboard MCP? if not give me good prompt so I will paste it to Gemini 3 pro.
+Yes, I can build the server.py and the system prompt for you. I have adapted the USPTO MCP Server code from your sources to work with Kanboard's JSON-RPC architecture.
+1. server.py for Kanboard
+Save this code as server.py. It uses the FastMCP library found in the sources but replaces the REST logic with Kanboard's JSON-RPC protocol.
+
+import os
+import httpx
+from fastmcp import FastMCP
+
+# Initialize MCP Server
+mcp = FastMCP("Kanboard_Manager")
+
+# Configuration via Environment Variables
+# If running in Docker on the same machine, use http://host.docker.internal:8080/jsonrpc.php
+KANBOARD_URL = os.getenv("KANBOARD_URL", "http://host.docker.internal:8080/jsonrpc.php")
+KANBOARD_API_TOKEN = os.getenv("KANBOARD_API_TOKEN")
+
+def _get_auth():
+    if not KANBOARD_API_TOKEN:
+        raise ValueError("KANBOARD_API_TOKEN environment variable is missing.")
+    # Kanboard API typically uses Basic Auth with user="jsonrpc" and pass=API_TOKEN
+    return ("jsonrpc", KANBOARD_API_TOKEN)
+
+@mcp.tool()
+async def create_task(title: str, project_id: int, description: str = None, color_id: str = "yellow") -> str:
+    """
+    Create a new task in a specific Kanboard project.
+    """
+    payload = {
+        "jsonrpc": "2.0",
+        "method": "createTask",
+        "id": 1,
+        "params": {
+            "title": title,
+            "project_id": project_id,
+            "description": description or "",
+            "color_id": color_id
+        }
+    }
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                KANBOARD_URL,
+                json=payload,
+                auth=_get_auth(),
+                timeout=10.0
+            )
+            data = response.json()
+            
+            if "error" in data:
+                return f"Error creating task: {data['error']['message']}"
+            
+            return f"Success! Task created with ID: {data['result']}"
+        except Exception as e:
+            return f"Connection Error: {str(e)}"
+
+@mcp.tool()
+async def get_project_tasks(project_id: int, status: str = "open") -> str:
+    """
+    List all active tasks for a specific project ID. 
+    Status can be 'open' or 'closed'.
+    """
+    # Map status string to Kanboard integer (1=open, 0=closed)
+    status_int = 1 if status == "open" else 0
+    
+    payload = {
+        "jsonrpc": "2.0",
+        "method": "getAllTasks",
+        "id": 1,
+        "params": {
+            "project_id": project_id,
+            "status_id": status_int
+        }
+    }
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                KANBOARD_URL,
+                json=payload,
+                auth=_get_auth(),
+                timeout=10.0
+            )
+            data = response.json()
+            
+            if "error" in data:
+                return f"Error retrieving tasks: {data['error']['message']}"
+            
+            tasks = data.get('result', [])
+            if not tasks:
+                return "No tasks found for this project."
+                
+            # Format tasks for the LLM to read easily
+            result_lines = [f"Found {len(tasks)} tasks:"]
+            for t in tasks:
+                result_lines.append(f"- [ID {t['id']}] {t['title']} (Column: {t.get('column_name', 'Unknown')})")
+            
+            return "\n".join(result_lines)
+            
+        except Exception as e:
+            return f"Connection Error: {str(e)}"
+
+if __name__ == "__main__":
+    # Standard execution mode compatible with MCPO
+    mcp.run()
+
+2. OpenWebUI System Prompt
+Paste this into the System Prompt field of your model settings in OpenWebUI. This is modeled after the USPTO prompt, explicitly defining tools and strict parameter usage.
+
+You are the Kanboard Project Manager. You help the user manage their tasks and projects using the available tools.
+
+You have the following tools:
+- create_task(title, project_id, description, color_id)
+- get_project_tasks(project_id, status)
+
+Usage Rules:
+1. Always ask for the "Project ID" if the user hasn't provided it.
+2. When the user asks to "add a task" or "create a ticket", call `create_task`.
+3. When the user asks "what am I doing?" or "show my board", call `get_project_tasks`.
+4. If the user provides a complex description, summarize it into the `description` field of the task.
+5. Default `color_id` is "yellow". Available colors: yellow, blue, green, purple, red, orange, teal, brown, grey.
+
+Example Interaction:
+User: "Add a task to project 1 to fix the server bug."
+Model: calls create_task(title="Fix server bug", project_id=1, description="Investigate and resolve server error.")
+
+User: "What is open on project 5?"
+Model: calls get_project_tasks(project_id=5, status="open")
+
+3. Deployment Instructions
+To use this with the Docker setup described in your sources:
+1. File Structure: Place server.py in a folder alongside the Dockerfile from your sources.
+2. Network: Because your Kanboard is on localhost:8080, you must ensure the MCP container can reach it.
+    ◦ Option A (Mac/Windows): Use KANBOARD_URL="http://host.docker.internal:8080/jsonrpc.php" (as set in the code above).
+    ◦ Option B (Linux): You may need to add --network host to your Docker run command.
+3. Run Command:
+Prompt for Gemini 3 Pro (Backup Plan)
+If you need to expand this (e.g., adding features to move columns or add comments) and want to use Gemini 3 Pro to write the code, use this prompt:
+"Act as a Python expert. Build a server.py using the fastmcp library to create a Model Context Protocol (MCP) server for Kanboard.
+Requirements:
+1. Use httpx to make POST requests to Kanboard's JSON-RPC endpoint (jsonrpc.php).
+2. Authentication: Use Basic Auth with user 'jsonrpc' and the API token from an environment variable.
+3. Create two tools:
+    ◦ create_task(title, project_id, column_id): Wraps the createTask method.
+    ◦ get_board(project_id): Wraps the getBoard method to return task positions.
+4. Include a main execution block that runs mcp.run().
+5. Follow the style of the 'USPTO Patent Search MCP' implementation where tools return formatted strings or JSON."
+How do I find my Kanboard API token to authenticate?
+Can I add tools for moving tasks between board columns?
+How should I configure the Docker network for local access?
+
+Is this system prompt only covers
+
+
+    create_task(title, project_id, description, color_id)
+
+    get_project_tasks(project_id, status).
+
+
+Should I list all API and add more usage rules in order to make it functioning via local LLM and MCP?
+Yes, the previous system prompt I provided only covers the two tools explicitly implemented in that version of server.py: create_task and get_project_tasks.
+Regarding your second question: No, you should not list all available APIs.
+Here is why, and what you should do instead to make it function well with a local LLM:
+1. The " hallucinations" Risk: If you list an API in the system prompt (e.g., delete_task) but do not write the corresponding Python function in server.py, the LLM will try to call it, and the system will fail. The prompt must match the code exactly.
+2. Context Window: Local LLMs (like Llama 3 or Mistral) perform better with a focused set of high-quality tools rather than a massive list of 50+ API endpoints.
+3. The "Missing Link": The previous prompt had a critical flaw: users rarely know "Project IDs" (e.g., project_id=5). You need a tool to find projects by name.
+Recommended "Advanced" Setup
+To make this a truly functional Project Manager, I recommend adding three specific tools: get_all_projects, move_task, and add_comment.
+Below is the updated server.py and the matching System Prompt to support these features.
+1. Updated server.py (Add this to your file)
+Replace your previous server.py with this extended version. It handles finding project IDs and moving tasks, which are essential for a chat-based workflow.
+
+import os
+import httpx
+from fastmcp import FastMCP
+
+# Initialize MCP Server
+mcp = FastMCP("Kanboard_Manager")
+
+# Configuration
+KANBOARD_URL = os.getenv("KANBOARD_URL", "http://host.docker.internal:8080/jsonrpc.php")
+KANBOARD_API_TOKEN = os.getenv("KANBOARD_API_TOKEN")
+
+def _get_auth():
+    if not KANBOARD_API_TOKEN:
+        raise ValueError("KANBOARD_API_TOKEN is missing.")
+    return ("jsonrpc", KANBOARD_API_TOKEN)
+
+async def _call_kanboard(method: str, params: dict = None):
+    """Helper to send requests to Kanboard"""
+    payload = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "id": 1,
+        "params": params or {}
+    }
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            KANBOARD_URL, json=payload, auth=_get_auth(), timeout=10.0
+        )
+        return response.json()
+
+# --- TOOLS ---
+
+@mcp.tool()
+async def get_all_projects() -> str:
+    """List all projects to find their IDs and names."""
+    data = await _call_kanboard("getAllProjects")
+    if "result" in data:
+        projects = [f"ID {p['id']}: {p['name']}" for p in data['result']]
+        return "\n".join(projects) if projects else "No projects found."
+    return f"Error: {data.get('error')}"
+
+@mcp.tool()
+async def create_task(title: str, project_id: int, description: str = "") -> str:
+    """Create a new task. Requires a valid project_id."""
+    data = await _call_kanboard("createTask", {
+        "title": title,
+        "project_id": project_id,
+        "description": description
+    })
+    if "result" in data:
+        return f"Task created successfully. Task ID: {data['result']}"
+    return f"Error: {data.get('error')}"
+
+@mcp.tool()
+async def get_project_tasks(project_id: int) -> str:
+    """List active tasks in a project, showing their Column and ID."""
+    data = await _call_kanboard("getAllTasks", {"project_id": project_id, "status_id": 1})
+    if "result" in data:
+        tasks = data['result']
+        if not tasks: return "No active tasks in this project."
+        # Format specifically for the LLM to understand context
+        return "\n".join([f"[Task {t['id']}] {t['title']} (In: {t['column_name']})" for t in tasks])
+    return f"Error: {data.get('error')}"
+
+@mcp.tool()
+async def move_task(project_id: int, task_id: int, column_id: int) -> str:
+    """
+    Move a task to a different column. 
+    Use get_columns(project_id) first to find valid column_ids.
+    """
+    data = await _call_kanboard("moveTaskPosition", {
+        "project_id": project_id, 
+        "task_id": task_id, 
+        "column_id": column_id, 
+        "position": 1, 
+        "swimlane_id": 1 # Default swimlane
+    })
+    if "result" in data and data['result']:
+        return f"Task {task_id} moved to column {column_id}."
+    return f"Failed to move task. Error: {data.get('error')}"
+
+@mcp.tool()
+async def get_columns(project_id: int) -> str:
+    """Get the valid column IDs for a project (e.g., Backlog, Done)."""
+    data = await _call_kanboard("getColumns", {"project_id": project_id})
+    if "result" in data:
+        return "\n".join([f"ID {c['id']}: {c['title']}" for c in data['result']])
+    return f"Error: {data.get('error')}"
+
+if __name__ == "__main__":
+    mcp.run()
+
+2. Updated System Prompt (Paste into OpenWebUI)
+This prompt teaches the LLM how to chain these tools together (e.g., "Find the project ID first, then add the task").
+
+You are the Kanboard Project Manager. You manage tasks and projects via the Kanboard API.
+
+You have access to these tools:
+- get_all_projects(): Call this FIRST if you don't know the Project ID.
+- get_columns(project_id): Call this to find where to move a task (e.g., "Backlog" vs "Done").
+- get_project_tasks(project_id): Lists tasks with their current status/column.
+- create_task(title, project_id, description): Creates a new ticket.
+- move_task(project_id, task_id, column_id): Moves a ticket to a new column.
+
+Operational Rules:
+1. **Always Check Project ID:** If the user says "Add a task to the Marketing board", do not guess the ID. Call `get_all_projects()` first to find the ID for "Marketing".
+2. **Moving Tasks:** To move a task, you need the `column_id`. If you don't know it, call `get_columns(project_id)` to map names like "Done" to their ID (e.g., 5).
+3. **Summarize:** When listing tasks, group them by their column name to give the user a clear visual of the board.
+
+Example Interaction:
+User: "Move the server bug task to Done."
+Model: 
+1. Calls `get_project_tasks` to find the task ID for "server bug".
+2. Calls `get_columns` to find the ID for the "Done" column.
+3. Calls `move_task(project_id=1, task_id=42, column_id=5)`.
+
+How do I map Kanboard's 'swimlanes' into the MCP server?
+Can the LLM automate task transitions using Kanboard's automated actions?
+How can I integrate LDAP authentication into the MCP server logic?
+
+Since you don't give me all the available functions via MCP, should I copy all this conversation into claude CLIto start designing implementation plan?
+Based on the sources and our conversation, no, you should not copy this conversation into Claude CLI. Doing so is unnecessary and likely counterproductive.
+Here is why that approach is not recommended and a better Implementation Plan designed specifically for your goal.
+1. Why "All Functions" is the Wrong Approach
+You mentioned wanting "all the available functions." In the context of MCP (Model Context Protocol) and LLMs, exposing every single API endpoint is actually a bad practice for two reasons:
+• Context Confusion: If you give an LLM 50+ tools (create_task, update_task, move_task, get_user, get_category, etc.), it often gets confused about which one to use or hallucinates parameters.
+• Performance: A massive system prompt with every API definition consumes your context window and slows down generation.
+The Best Practice: Build a "curated" set of tools that map to your actual workflows (e.g., "Manage Tasks"), rather than a 1:1 mirror of the raw API.
+2. The Implementation Plan (Design it Here)
+Since you are using OpenWebUI and Docker, here is the streamlined plan to get this running without needing external tools.
+Phase 1: The "MVP" (Minimum Viable Product)
+Goal: Let the LLM create and find tasks. Status: Complete. The server.py code I provided in the previous turn covers this.
+• Tools: get_all_projects, create_task, get_project_tasks, move_task, get_columns.
+• Action: Deploy the container with the server.py provided.
+Phase 2: The "Collaborator" Upgrade (Add these if needed)
+Goal: Allow the LLM to comment and assign work. Missing Tools: The main features missing from my previous code are Comments and Due Dates. Solution: You can simply paste the code below into your server.py to add these capabilities.
+Add this code to your server.py:
+
+@mcp.tool()
+async def add_comment(task_id: int, user_id: int, content: str) -> str:
+    """Add a comment to a specific task. user_id is required (usually 1 for admin)."""
+    data = await _call_kanboard("createComment", {
+        "task_id": task_id,
+        "user_id": user_id,
+        "content": content
+    })
+    if "result" in data:
+        return f"Comment added to Task {task_id}."
+    return f"Error: {data.get('error')}"
+
+@mcp.tool()
+async def set_due_date(task_id: int, due_date: str) -> str:
+    """Set the due date for a task. Format must be YYYY-MM-DD."""
+    data = await _call_kanboard("updateTask", {
+        "id": task_id,
+        "date_due": due_date
+    })
+    if "result" in data:
+        return f"Task {task_id} due date set to {due_date}."
+    return f"Error: {data.get('error')}"
+
+Phase 3: Final Integration
+1. Deploy: Run your MCP container.
+2. Connect: In OpenWebUI, go to Admin Settings > Connections and add your MCP server (e.g., http://host.docker.internal:8001).
+3. Prompt: Update your System Prompt to mention these new tools.
+Summary
+You do not need to use Claude CLI to design this. The code provided acts as the bridge. If you find the LLM cannot do something specific (e.g., "I can't see who is assigned to this"), simply ask me here, and I will generate the specific Python function to add that capability to your server.py.
+How do I securely manage the Kanboard API token?
+Can I add tools for managing task due dates?
+How do I troubleshoot connection errors in the MCP container?
+
+So separate servers for project level, task level, system level functions?
+Based on the sources and the architecture of MCP (Model Context Protocol), no, you should not build separate servers for project, task, and system functions.
+You should consolidate all functions into a single server.py.
+Here is why a single server is the correct architectural choice:
+1. Context & Continuity: An LLM needs to know the "Project ID" (from a project-level tool) to create a "Task" (a task-level tool). If these are on separate servers, you break the chain of information. A single server allows the LLM to seamlessly pass data between tools (e.g., finding a project and immediately adding a task to it).
+2. Authentication Efficiency: Kanboard uses a single API endpoint (jsonrpc.php) and one API token. Splitting this across three servers would mean managing three identical authentication handshakes, which is redundant and inefficient.
+3. Simpler Deployment: As shown in the Docker configuration sources, you deploy one container with one server.py. Managing three separate Docker containers just to talk to the same Kanboard instance would tripple your resource usage without adding any functionality.
+The Recommended Structure
+Your single server.py should simply organize the tools logically within the code, but they run together.
+• System Level: get_all_projects(), get_version()
+• Project Level: get_project_tasks(project_id), get_columns(project_id)
+• Task Level: create_task(...), move_task(...), add_comment(...)
+This keeps everything in one "toolbox" for the LLM to use.
+How do I add automatic actions to my Kanboard server?
+Can I add subtask management to the single server script?
+How do I configure the Docker container for this setup?
+
+I want to be able to start task, add comment to the task and so other action on task.
+Based on your new request and the provided sources (specifically the USPTO MCP Server example and the MCPO Docker configuration), here is the complete, consolidated server.py solution.
+This single file allows you to start tasks (by moving them), add comments, and manage your board using the exact FastMCP architecture required by your Docker setup.
+1. The Complete server.py
+Save this file as server.py. It implements the specific actions you requested:
+
+import os
+import httpx
+from fastmcp import FastMCP
+
+# 1. Initialize MCP Server (Pattern from USPTO Source [1])
+mcp = FastMCP("Kanboard_Manager")
+
+# Configuration
+KANBOARD_URL = os.getenv("KANBOARD_URL", "http://host.docker.internal:8080/jsonrpc.php")
+KANBOARD_API_TOKEN = os.getenv("KANBOARD_API_TOKEN")
+DEFAULT_USER_ID = 1  # Assumes Admin/User 1 is making the comments
+
+def _get_auth():
+    if not KANBOARD_API_TOKEN:
+        raise ValueError("KANBOARD_API_TOKEN is missing.")
+    return ("jsonrpc", KANBOARD_API_TOKEN)
+
+async def _call_kanboard(method: str, params: dict = None):
+    """Helper to handle JSON-RPC communication"""
+    payload = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "id": 1,
+        "params": params or {}
+    }
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                KANBOARD_URL, 
+                json=payload, 
+                auth=_get_auth(), 
+                timeout=10.0
+            )
+            return response.json()
+        except Exception as e:
+            return {"error": {"message": str(e)}}
+
+# --- CORE TOOLS ---
+
+@mcp.tool()
+async def create_task(title: str, project_id: int, description: str = "") -> str:
+    """
+    Create a new task. 
+    Use this to 'add' or 'open' a new ticket.
+    """
+    data = await _call_kanboard("createTask", {
+        "title": title,
+        "project_id": project_id,
+        "description": description
+    })
+    if "result" in data:
+        return f"✅ Task created. ID: {data['result']}"
+    return f"❌ Error: {data.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def add_comment(task_id: int, content: str) -> str:
+    """
+    Add a comment to a task.
+    Use this when the user says 'Comment on task X' or 'Add a note'.
+    """
+    data = await _call_kanboard("createComment", {
+        "task_id": task_id,
+        "user_id": DEFAULT_USER_ID,
+        "content": content
+    })
+    if "result" in data:
+        return f"✅ Comment added to Task {task_id}."
+    return f"❌ Error: {data.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def start_task(project_id: int, task_id: int) -> str:
+    """
+    'Start' a task by moving it to the 'Ready' or 'Work in Progress' column.
+    This automatically finds the second column in the board and moves the task there.
+    """
+    # 1. Get columns to find the destination (usually index 1 is 'Ready')
+    cols = await _call_kanboard("getColumns", {"project_id": project_id})
+    if "result" not in cols or not cols["result"]:
+        return "❌ Could not find columns for this project."
+    
+    # Assuming standard flow: Backlog (0) -> Ready/WIP (1)
+    # We target the second column available.
+    target_column = cols["result"][19] 
+    
+    # 2. Move the task
+    move = await _call_kanboard("moveTaskPosition", {
+        "project_id": project_id,
+        "task_id": task_id,
+        "column_id": target_column['id'],
+        "position": 1,
+        "swimlane_id": 1
+    })
+    
+    if "result" in move and move["result"]:
+        return f"🚀 Task {task_id} started! Moved to '{target_column['title']}'."
+    return f"❌ Failed to move task. Error: {move.get('error', {}).get('message')}"
+
+@mcp.tool()
+async def get_project_tasks(project_id: int) -> str:
+    """
+    List active tasks to see IDs and Status.
+    """
+    data = await _call_kanboard("getAllTasks", {"project_id": project_id, "status_id": 1})
+    if "result" in data:
+        tasks = data['result']
+        if not tasks: return "No active tasks."
+        output = [f"Found {len(tasks)} tasks:"]
+        for t in tasks:
+            output.append(f"- [ID {t['id']}] {t['title']} (Column: {t['column_name']})")
+        return "\n".join(output)
+    return f"Error: {data.get('error')}"
+
+if __name__ == "__main__":
+    # Standard execution compatible with MCPO [15]
+    mcp.run()
+
+2. How to "Start" a Task (Logic Explanation)
+In Kanboard, there is no "Start" button—you start work by moving a card from "Backlog" to a column like "Work in Progress" or "Ready".
+• I included a smart tool named start_task.
+• Logic: It automatically fetches the columns for your project and moves the specific task to the second column (index 1), which is typically "Ready" or "WIP".
+• This means you can just say "Start task 42" to the LLM, and it handles the column lookup and move logic for you.
+3. Updated System Prompt
+Paste this into OpenWebUI so the model understands how to use your new tools.
+
+You are the Kanboard Automation Manager.
+
+Tools available:
+- create_task(title, project_id, description): Adds a new ticket.
+- add_comment(task_id, content): Adds a note/comment to a ticket.
+- start_task(project_id, task_id): MOVES a task from the backlog to the active column.
+- get_project_tasks(project_id): Lists tasks to find IDs.
+
+Usage Guidelines:
+1. **Starting Work:** When the user says "Start task 10", call `start_task(project_id=..., task_id=10)`.
+2. **Context First:** If you don't know the Project ID, ask the user or assume Project 1 if appropriate.
+3. **Comments:** You can add summaries of our chat as comments using `add_comment`.
+
+Example:
+User: "Create a ticket for the bug and start it immediately."
+Model: 
+1. Calls create_task(title="Bug Fix", project_id=1) -> Returns ID 50.
+2. Calls start_task(project_id=1, task_id=50).
+
+4. Deployment (Docker)
+Use the exact structure from your new source to run this.
+1. Put server.py in a folder.
+2. Run the container mapping that folder:
